@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy"
+content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Rootbit · CU Inspector</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0;background:#0c1117;color:#edf3fa;font:15px/1.5 system-ui}
+main {width:min(1100px,94%);margin:36px auto}
+header,nav,.row {display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+header {border-bottom:1px solid #32404b;padding-bottom:16px;font:700 13px monospace;letter-spacing:.12em}
+b,a,header,.gain {color:#63e4c1}
+.loss,#warning {color:#ffab92}
+h1 {font-size:clamp(32px,5vw,52px);letter-spacing:-.055em;margin:22px 0 0}
+p,small {color:#a8bacb;margin:4px 0 16px}
+section,article {background:#151e28;border:1px solid #2a3745;border-radius:14px;padding:18px}
+article {flex:1;min-width:145px}
+strong {display:block;font-size:26px;letter-spacing:-.04em}
+section {margin:16px 0}
+button,select,input,textarea {background:#101720;color:inherit;font:inherit;border:1px solid #415263;border-radius:7px}
+button,select,input {padding:7px 10px}
+button,select,summary {cursor:pointer}
+button:hover,button:focus {border-color:#63e4c1}
+#apply {background:#63e4c1;color:#091d1a;font-weight:700}
+textarea {width:100%;padding:12px;font:14px/1.6 monospace;margin:10px 0}
+input {width:90px;text-align:right}
+table {border-collapse:collapse;width:100%;font:14px monospace;text-align:right;white-space:nowrap}
+td,th {padding:8px;border-bottom:1px solid #293641}
+th {color:#adbfce;font:600 12px system-ui}
+td:first-child,th:first-child {text-align:left;max-width:210px;overflow:hidden;text-overflow:ellipsis}
+.bar {width:24%;min-width:110px;background:linear-gradient(90deg,transparent 49.7%,#718393 50%,transparent 50.3%)}
+i {display:block;height:9px;border-radius:2px;background:currentColor}
+#story {margin:15px 0;color:#dce8f6}
+#warning {white-space:pre-wrap}
+@media print {body,section,article {background:white;color:black}nav,details,button,input[type=file]{display:none}}
+</style>
+<main>
+<header><span>◩ ROOTBIT / CU INSPECTOR</span><span>LOCAL ONLY · 01</span></header>
+<h1>Which build costs less?</h1>
+<p>Compare Solana compute units (CU) per call. Change call counts to model your workload.</p>
+<section>
+<nav>
+<select id="presets" aria-label="Sample data">
+<option>Rootbit vs Crust · measured</option><option>Hidden regression · simulated</option>
+</select>
+<button id="reset">Reset sample</button><button id="swap">Swap builds</button>
+<button id="equal">Equal calls</button><button id="save">Export JSON</button>
+</nav>
+<details id="panel">
+<summary style="margin-top:14px">Paste or import CSV</summary>
+<p>Use four columns and unique names. One row per operation. No quoted fields. Up to 500 rows.</p>
+<input style="width:100%" type="file" accept=".csv,.txt" id="file" aria-label="CSV file">
+<textarea id="csv" rows="7" aria-label="CSV data" spellcheck="false"></textarea>
+<button id="apply">Compare builds</button>
+</details>
+<div role="alert" id="warning"></div>
+</section>
+<div id="result">
+<div class="row" id="cards"></div>
+<p id="story" aria-live="polite"></p>
+<section>
+<div class="row"><b id="label"></b><small>Weighted impact · savings ← 0 → extra CU</small></div>
+<div style="overflow:auto">
+<table><thead><tr>
+<th>Operation</th><th>Calls</th><th id="base"></th><th id="next"></th>
+<th>Δ per call</th><th>Impact</th><th>Δ total CU</th>
+</tr></thead><tbody id="rows"></tbody></table>
+</div>
+</section>
+<p id="note"></p>
+</div>
+<small>CU differences measure execution cost, not fee savings or correctness. No uploads or network requests.</small>
+<a href="https://github.com/SrMessiSOL/rootbit/blob/b78b2a954b25d2167f8cccd33ccf21e82f547dc3/compare/RANGE35.md">
+Sample methodology</a>
+</main>
+<script>
+'use strict'
+const $ = id => document.getElementById(id)
+const examples = [`operation,Crust,Range,calls
+Op 01,57.1364,56.4309,10000
+Op 02,142.2075,119.2097,10000
+Op 03,218.7219,200.6353,10000
+Op 04,214.2944,202.3796,10000
+Op 05,371.3898,360.148,10000
+Op 06,206.1627,190.3507,10000
+Op 07,396.8952,309.0382,10000
+Op 08,184.913,154.2274,10000
+Op 09,52.5008,51.3093,10000
+Op 10,50,50,10000
+Op 11,60.6256,59.7437,10000
+Op 12,66.4127,66.1633,10000
+Op 13,88,87,10000
+Op 14,54.4019,52.8494,10000`,
+`operation,Before,After,calls
+Deposit,1500,1100,100
+Swap,800,890,4000
+Claim,1200,950,100`]
+function parse(text) {
+  const lines = text.trim().split(/\r?\n/)
+  if (lines.length < 2 || lines.length > 501) throw Error('Provide a header and 1–500 operations.')
+  if (lines[0].includes('"')) throw Error('Use an unquoted header.')
+  const fields = line => line.split(',').map(v => v.trim())
+  const header = fields(lines.shift())
+  const [op,base,next,calls] = header
+  if (header.length !== 4 || op !== 'operation' || calls !== 'calls' || !base || !next || base === next)
+    throw Error('Expected operation,Before,After,calls. Use distinct build names.')
+  const seen = new Set()
+  const data = lines.map((line,i) => {
+    const parts = fields(line)
+    const [name,a,b,n] = parts
+    const fail = msg => {throw Error('Line ' + (i+2) + ' · ' + msg)}
+    if (parts.length !== 4 || !name || line.includes('"')) fail('Expected four unquoted fields.')
+    if (seen.has(name)) fail('Duplicate operation.')
+    seen.add(name)
+    if (![a,b].every(v => /^\d+(\.\d{1,4})?$/.test(v) && +v <= 1e7))
+      fail('CU must be 0–10,000,000 with up to four decimal places.')
+    if (!/^\d+$/.test(n) || +n > 1e8) fail('Calls must be an integer from 0 to 100,000,000.')
+    return {name,a:+a,b:+b,n:+n}
+  })
+  return {base,next,data}
+}
+function analyze(data) {
+  // Integer ten-thousandths keep equal totals equal, even for decimal means.
+  const units = x => BigInt(Math.round(x * 10000))
+  let before = 0n, after = 0n, count = 0
+  const impacts = data.map(({a,b,n}) => {
+    before += units(a)*BigInt(n)
+    after += units(b)*BigInt(n)
+    count += n
+    return Number((units(b)-units(a))*BigInt(n))/10000
+  })
+  if (!count) throw Error('Set at least one call above zero.')
+  const delta = Number(after-before)/10000
+  const percent = before ? Number(after-before)*100/Number(before) : null
+  return {count,meanA:Number(before)/10000/count,meanB:Number(after)/10000/count,delta,percent,impacts}
+}
+let model, report, origin
+const fmt = v => v.toLocaleString('en-US',{maximumFractionDigits:4})
+const signed = v => (v>0?'+':'')+fmt(v)
+const color = v => v<0?'gain':v>0?'loss':''
+function add(parent,tag,value='') {
+  const child = document.createElement(tag)
+  child.textContent = value
+  parent.append(child)
+  return child
+}
+function render() {
+  const {base,next,data} = model
+  report = analyze(data)
+  const {count,meanA,meanB,delta,percent,impacts} = report
+  $('cards').replaceChildren()
+  function card(title,value,style='') {
+    const item = add($('cards'),'article')
+    add(item,'small',title)
+    add(item,'strong',value).className = style
+  }
+  card(base+' · CU/call',fmt(meanA))
+  card(next+' · CU/call',fmt(meanB))
+  card('Weighted change',percent===null?'N/A':signed(percent)+'%',color(delta))
+  card('Total CU change',signed(delta),color(delta))
+  const peak = Math.max(...impacts.map(Math.abs))
+  const idx = impacts.findIndex(x=>Math.abs(x)===peak)
+  const driver = peak ? data[idx].name+' has the largest impact ('+signed(impacts[idx])+' CU).' : 'No weighted change.'
+  const worse = impacts.filter(x=>x>0).length
+  $('story').textContent = fmt(count)+' calls. '+driver+' Operations with extra CU at this mix: '+worse+'.'
+  $('base').textContent = base
+  $('next').textContent = next
+  $('label').textContent = origin
+  $('note').textContent = 'Totals use your counts × mean CU. Bars scale to the largest absolute impact.'
+  $('rows').replaceChildren()
+  data.forEach(({name,a,b,n},i)=>{
+    const row = add($('rows'),'tr')
+    const cell = value => add(row,'td',value)
+    cell(name).title = name
+    const input = add(cell(''),'input')
+    input.type='number'
+    input.min=0
+    input.max=1e8
+    input.value=n
+    input.setAttribute('aria-label',name+' calls')
+    input.oninput=()=>{$('save').disabled=true}
+    input.onchange=()=>guard(()=>{
+      if (!input.value || !input.validity.valid) throw Error('Enter a whole call count from 0 to 100,000,000.')
+      data[i].n=Number(input.value)
+      sync()
+    })
+    cell(fmt(a))
+    cell(fmt(b))
+    cell(signed(b-a)).className=color(b-a)
+    const bar=add(cell(''),'i')
+    bar.parentNode.className='bar'
+    const width=peak ? Math.abs(impacts[i])/peak*50 : 0
+    bar.className=color(impacts[i])
+    bar.style.width=width+'%'
+    bar.style.marginLeft=(impacts[i]<0?50-width:50)+'%'
+    cell(signed(impacts[i])).className=color(impacts[i])
+  })
+}
+function guard(action) {
+  $('warning').textContent=''
+  try {
+    action()
+    $('save').disabled=false
+  } catch(e) {
+    $('warning').textContent=e.message+' Fix the input or reset the sample.'
+    $('save').disabled=true
+    $('cards').replaceChildren()
+    $('story').textContent=''
+    $('rows').replaceChildren()
+    $('panel').open=true
+    $('note').textContent=''
+    $('label').textContent=''
+  }
+}
+function sync() {
+  const {base,next,data}=model
+  $('csv').value=['operation,'+base+','+next+',calls',...data.map(r=>[r.name,r.a,r.b,r.n].join(','))].join('\n')
+  render()
+}
+function load(text,title) {
+  $('csv').value=text
+  guard(()=>{
+    model=null
+    model=parse(text)
+    origin=title
+    render()
+    $('panel').open=false
+  })
+}
+function sample() {
+  const n=$('presets').selectedIndex
+  load(examples[n],n?'Simulated workload':'Rootbit v3.5 · LiteSVM · seed 350035')
+}
+$('reset').onclick=$('presets').onchange=sample
+$('apply').onclick=()=>load($('csv').value,'Custom workload')
+$('file').onchange=async e=>{
+  const file=e.target.files[0]
+  if (!file) return
+  e.target.value=''
+  if (file.size>200000) return guard(()=>{throw Error('CSV exceeds 200 KB.')})
+  try {load(await file.text(),'Imported workload')} catch { $('warning').textContent='Could not read file.' }
+}
+$('swap').onclick=()=>guard(()=>{
+  if (!model) throw Error('Load a valid CSV first.')
+  const {base,next,data}=model
+  model={base:next,next:base,data:data.map(r=>({...r,a:r.b,b:r.a}))}
+  sync()
+})
+$('equal').onclick=()=>guard(()=>{
+  if (!model) throw Error('Load a valid CSV first.')
+  model.data.forEach(r=>r.n=1)
+  sync()
+})
+$('save').onclick=()=>{
+  const url=URL.createObjectURL(new Blob([JSON.stringify({origin,...model,report},null,2)],{type:'application/json'}))
+  const link=document.createElement('a')
+  link.href=url
+  link.download='cu-comparison.json'
+  link.click()
+  setTimeout(()=>URL.revokeObjectURL(url),1000)
+}
+sample()
+</script>
+</html>
